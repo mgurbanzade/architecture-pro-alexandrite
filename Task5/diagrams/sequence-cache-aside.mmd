@@ -1,0 +1,33 @@
+sequenceDiagram
+    autonumber
+    actor Op as Оператор
+    participant UI as MES (React)
+    participant API as MES API (C#35;)
+    participant R as Redis (кеш страниц)
+    participant DB as MES db
+
+    rect rgb(232, 244, 253)
+    Note over Op,DB: Чтение (Cache-Aside, TTL 5 секунд)
+    Op->>UI: Открывает список
+    UI->>API: GET /orders?status=MANUFACTURING_APPROVED&page=1
+    API->>R: GET mes:page:MANUFACTURING_APPROVED:1
+    alt Попадание
+        R-->>API: JSON страницы
+    else Промах
+        R-->>API: nil
+        API->>DB: SELECT ... WHERE status = ? ORDER BY approved_at DESC LIMIT 50
+        DB-->>API: Строки
+        API->>R: SET mes:page:MANUFACTURING_APPROVED:1 JSON EX 5, SADD mes:pages:MANUFACTURING_APPROVED
+    end
+    API-->>UI: 200 OK
+    end
+
+    rect rgb(255, 243, 224)
+    Note over Op,DB: Запись: смена статуса удаляет страницы двух затронутых статусов
+    Op->>UI: «Взять заказ»
+    UI->>API: POST /orders/{id}/take
+    API->>DB: UPDATE ... WHERE status = MANUFACTURING_APPROVED, COMMIT
+    API->>R: UNLINK всех страниц двух статусов<br/>(ключи страниц статуса хранятся в наборе mes:pages:{status})
+    API-->>UI: 200 OK
+    Note over API,DB: Следующие запросы всех операторов — промахи и одновременные запросы в БД
+    end
