@@ -1,0 +1,67 @@
+sequenceDiagram
+    autonumber
+    actor Op as Оператор
+    participant UI as MES (React)
+    participant API as MES API (C#35;)
+    participant R as Redis (кеш списка)
+    participant DB as MES db (primary)
+    participant RP as MES db (реплика)
+    participant MQ as RabbitMQ
+    participant CRM as CRM API
+
+    rect rgb(232, 244, 253)
+    Note over Op,RP: Чтение списка заказов в работе (фильтр по статусу, keyset-пагинация)
+    Op->>UI: Открывает первую страницу MES
+    UI->>API: GET /orders?status=MANUFACTURING_APPROVED&limit=50<br/>If-None-Match: "v1842"
+    API->>R: GET mes:v1:orders:version
+    R-->>API: 1842
+    alt Версия не изменилась
+        API-->>UI: 304 Not Modified (без тела)
+    else Есть изменения
+        API->>R: ZREVRANGEBYSCORE mes:v1:orders:status:MANUFACTURING_APPROVED +inf -inf LIMIT 0 50
+        R-->>API: 50 номеров заказов, новые первыми
+        API->>R: HMGET mes:v1:order:{id} для каждого номера (pipeline)
+        R-->>API: Карточки заказов
+        API-->>UI: 200 OK, ETag: "v1843", Cache-Control: private, no-cache
+    end
+    opt Промах: ключа нет (холодный старт, перезапуск Redis)
+        API->>R: SET mes:cache:rebuild-lock NX EX 30
+        API->>RP: SELECT заказы в работе ORDER BY approved_at DESC
+        RP-->>API: Заказы в работе
+        API->>R: ZADD в списки по статусам, HSET карточки, INCR version
+        API-->>UI: 200 OK
+    end
+    end
+
+    rect rgb(255, 243, 224)
+    Note over Op,CRM: Запись: оператор берёт заказ в работу (Write-Through)
+    Op->>UI: Нажимает «Взять заказ»
+    UI->>API: POST /orders/ORD-1F3A9C/take
+    API->>DB: BEGIN, UPDATE orders SET status = MANUFACTURING_STARTED, operator_id = op-12<br/>WHERE id = ORD-1F3A9C AND status = MANUFACTURING_APPROVED
+    alt Заказ уже взят другим оператором (0 строк)
+        DB-->>API: 0 rows
+        API->>DB: ROLLBACK
+        API-->>UI: 409 Conflict «Заказ уже взят»
+    else Заказ наш
+        DB-->>API: 1 row
+        API->>DB: INSERT INTO outbox (событие смены статуса для CRM), COMMIT
+        API->>R: MULTI: ZREM ...:MANUFACTURING_APPROVED ORD-1F3A9C, ZADD ...:MANUFACTURING_STARTED,<br/>HSET mes:v1:order:ORD-1F3A9C status operator_id, INCR mes:v1:orders:version, EXEC
+        API->>R: PUBLISH mes:orders:changes v1843
+        API-->>UI: 200 OK
+        R-->>API: Сообщение в канале изменений (все инстансы MES API)
+        API-->>UI: SSE «список изменился» всем операторам, браузеры перечитывают список с ETag
+        API->>MQ: Outbox relay публикует MANUFACTURING_STARTED
+        MQ->>CRM: Статус заказа для CRM
+    end
+    end
+
+    rect rgb(232, 245, 233)
+    Note over Op,CRM: Запись: продавец подтвердил заказ в CRM, он появляется у операторов
+    CRM->>MQ: MANUFACTURING_APPROVED (ORD-77B210)
+    MQ->>API: Доставка сообщения
+    API->>DB: UPDATE статус + INSERT в таблицу обработанных сообщений (идемпотентность), COMMIT
+    API->>R: MULTI: ZADD ...:MANUFACTURING_APPROVED ORD-77B210, HSET карточка, INCR version, EXEC
+    API->>R: PUBLISH mes:orders:changes
+    API->>MQ: ack
+    API-->>UI: SSE «новый заказ» — заказ виден операторам в течение секунды
+    end
